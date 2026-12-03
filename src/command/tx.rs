@@ -435,7 +435,7 @@ impl fmt::Display for TxCommand {
                 award_list.len()
             ),
             TxCommand::AwardClaim { status, vt_list } => {
-                write!(f, "AwardRanks ({}) - VtListLen {}", status, vt_list.len())
+                write!(f, "AwardClaim ({}) - VtListLen {}", status, vt_list.len())
             }
 
             // Trading

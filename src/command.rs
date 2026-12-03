@@ -1213,6 +1213,18 @@ pub async fn rank_count_categories(_client: &mut Client, round: u16, turn: u16) 
 }
 
 // Awards
+
+/// Best (lowest) place of one award row over the four categories.
+///
+/// A pilot is usually placed in only some categories, the others stay NULL.
+/// `Option::min` would return `None` as soon as one category is NULL (`None`
+/// orders before every `Some`), which dropped every award without a place in
+/// all four categories. Like the original C server (`handle_awards_available`)
+/// only the set places count, and a place below 1 is not valid.
+pub(crate) fn best_award_rank(ranks: [Option<i32>; 4]) -> Option<i32> {
+    ranks.into_iter().flatten().filter(|&rank| rank >= 1).min()
+}
+
 pub async fn award_available(client: &mut Client) -> CommandResult {
     let pg = get_pool();
     let cfg = get_config();
@@ -1233,14 +1245,7 @@ pub async fn award_available(client: &mut Client) -> CommandResult {
 
     let mut award_list = Vec::new();
     for award in award_rows {
-        if let Some(rank_val) = award
-            .rank1
-            .min(award.rank2.min(award.rank3.min(award.rank4)))
-        {
-            if rank_val < 0 {
-                continue;
-            }
-
+        if let Some(rank_val) = best_award_rank([award.rank1, award.rank2, award.rank3, award.rank4]) {
             let vt_ids: &[VTID] = if award.turn >= 6 {
                 // End of Turn Award
                 match client.faction {
@@ -1306,7 +1311,9 @@ pub async fn award_ranks(
         rank4: Option<i32>,
     }
 
-    let award_row: AwardRow = sqlx::query_as("SELECT rank1, rank2, rank3, rank4 FROM awards WHERE round = $2 AND turn = $3 AND xuid = $1").bind(client.xuid).bind(round as i16).bind(turn as i16).fetch_one(pg).await?;
+    // No row (already claimed or never awarded): an empty list instead of a
+    // database error that ends the session.
+    let award_row: AwardRow = sqlx::query_as("SELECT rank1, rank2, rank3, rank4 FROM awards WHERE round = $2 AND turn = $3 AND xuid = $1").bind(client.xuid).bind(round as i16).bind(turn as i16).fetch_optional(pg).await?.unwrap_or(AwardRow { rank1: None, rank2: None, rank3: None, rank4: None });
 
     let mut award_list = Vec::new();
 
@@ -1317,9 +1324,11 @@ pub async fn award_ranks(
         })
     }
 
+    // rank2 ranks the kill points (stat4, see give_turn_award), category 3 like
+    // the original C server (`category_list = {1, 3, 5, 6}`), not the kill count.
     if let Some(rank) = award_row.rank2 {
         award_list.push(AwardRankEntry {
-            category: RankCategory::KillCount,
+            category: RankCategory::KillPoints,
             rank: rank as u32,
         })
     }
@@ -1540,4 +1549,39 @@ pub async fn trade_vt(
         status: 0,
         vt_list: rx_vt_list,
     })
+}
+
+#[cfg(test)]
+mod award_rank_tests {
+    use super::best_award_rank;
+
+    #[test]
+    fn placed_in_all_categories() {
+        assert_eq!(best_award_rank([Some(3), Some(1), Some(7), Some(2)]), Some(1));
+    }
+
+    #[test]
+    fn placed_in_some_categories() {
+        // The common case: no win-rate place before 5 missions.
+        assert_eq!(best_award_rank([Some(3), Some(5), None, Some(1)]), Some(1));
+        assert_eq!(best_award_rank([None, Some(4), None, None]), Some(4));
+    }
+
+    #[test]
+    fn placed_nowhere() {
+        assert_eq!(best_award_rank([None, None, None, None]), None);
+    }
+
+    #[test]
+    fn invalid_places_are_ignored() {
+        assert_eq!(best_award_rank([Some(0), Some(-1), None, Some(6)]), Some(6));
+        assert_eq!(best_award_rank([Some(0), None, None, None]), None);
+    }
+
+    #[test]
+    fn option_min_drops_partial_rows() {
+        // Documents the old behaviour: Option::min treats None as the smallest value.
+        let (r1, r2, r3, r4) = (Some(3), Some(5), None::<i32>, Some(1));
+        assert_eq!(r1.min(r2.min(r3.min(r4))), None);
+    }
 }
